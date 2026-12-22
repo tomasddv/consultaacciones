@@ -1,29 +1,13 @@
 from __future__ import annotations
 
-import json
-import unicodedata
 from pathlib import Path
 
-import pandas as pd
 import streamlit as st
+from verified_discounts import load_snapshot, render_client, render_coverage
 
 
 BASE = Path(__file__).resolve().parent
 DATA = BASE / "data"
-
-
-def fold(value: object) -> str:
-    text = unicodedata.normalize("NFKD", str(value or ""))
-    return "".join(ch for ch in text if not unicodedata.combining(ch)).upper().strip()
-
-
-def load_data() -> tuple[pd.DataFrame, dict]:
-    frame = pd.read_csv(DATA / "client_discounts.csv", dtype={"codigo": str}, encoding="utf-8-sig").fillna("")
-    meta = json.loads((DATA / "snapshot_meta.json").read_text(encoding="utf-8"))
-    frame["busqueda"] = (
-        frame["codigo"].map(fold) + " " + frame["fantasia"].map(fold) + " " + frame["razon_social"].map(fold)
-    )
-    return frame, meta
 
 
 st.set_page_config(page_title="Descuentos DDV", page_icon="%", layout="wide", initial_sidebar_state="collapsed")
@@ -59,88 +43,19 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-df, meta = load_data()
-st.markdown('<div class="eyebrow">Distribuidora del Valle</div>', unsafe_allow_html=True)
 st.title("Consulta de descuentos")
-st.markdown('<div class="subtle">Noviembre 2026 · buscá por código o nombre de fantasía</div>', unsafe_allow_html=True)
-
+try:
+    snapshot = load_snapshot(DATA / "verified_actions.json")
+except (OSError, ValueError) as exc:
+    st.error("No se encuentra un relevamiento válido de Chess.")
+    st.stop()
+st.caption(f"Chess ERP · Relevado el {snapshot['as_of']} · buscá por código o nombre de fantasía")
+render_coverage(st,snapshot)
 query = st.text_input("Cliente", placeholder="Ejemplo: 4020 o Gardelitos", label_visibility="collapsed")
-matches = pd.DataFrame()
-if query.strip():
-    terms = [fold(term) for term in query.split() if term.strip()]
-    mask = df["busqueda"].map(lambda value: all(term in value for term in terms))
-    matches = df[mask]
-
-if not query.strip():
-    st.info("Ingresá un código o nombre para ver sus descuentos máximos.")
-elif matches.empty:
-    st.warning("No encontré ese cliente entre los grupos relevados.")
-else:
-    choices = (
-        matches[["codigo", "fantasia"]]
-        .drop_duplicates()
-        .assign(label=lambda x: x["codigo"] + " · " + x["fantasia"])
-    )
-    selected_label = st.selectbox("Coincidencias", choices["label"].tolist(), label_visibility="collapsed")
-    selected_code = selected_label.split(" · ", 1)[0]
-    client = df[df["codigo"] == selected_code].copy()
-    first = client.iloc[0]
-
-    st.markdown(
-        f"""
-        <div class="client-head">
-          <div class="client-name">{first['codigo']} · {first['fantasia']}</div>
-          <div class="client-meta">Promotor: {first['promotor'] or 'Sin dato'}<br>Ruta: {first['ruta'] or 'Sin dato'}<br>Subcanal: {first['subcanal'] or 'Sin dato'}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    family_priority = {
-        "VALUE LATA 473": 10,
-        "VALUE LITRO 1000": 11,
-        "VALUE LATON 710": 12,
-        "CORE RGB / 473": 20,
-        "CORE 269": 21,
-        "CORE LATA": 22,
-        "CORE SABORIZADAS 473": 23,
-        "LATONES": 30,
-        "PREMIUM LATON": 31,
-        "CERVEZA 0.0": 40,
-    }
-    client["orden"] = client["familia"].map(family_priority).fillna(50)
-    rows = client.sort_values(["orden", "familia", "porcentaje_maximo"], ascending=[True, True, False]).to_dict("records")
-    for start in range(0, len(rows), 2):
-        columns = st.columns(2)
-        for column, row in zip(columns, rows[start:start + 2]):
-            inferred = bool(row["tiene_inferidos"])
-            warning = '<div class="warning">Grupo pendiente de validación final en ERP</div>' if inferred else ""
-            with column:
-                st.markdown(
-                    f"""
-                    <div class="discount-card">
-                      <div class="family">{row['familia']}</div>
-                      <div class="pct">{row['porcentaje_maximo']:.2f}%</div>
-                      <div class="threshold">Máximo desde {float(row['desde_bultos']):g} bulto{'s' if float(row['desde_bultos']) != 1 else ''}</div>
-                      {warning}
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-                details = json.loads(row["detalle"])
-                detail_label = f"Ver {len(details)} {'acciones' if len(details) != 1 else 'acción'}"
-                with st.expander(detail_label):
-                    for detail in details:
-                        action = detail["accion_id"] or "s/n"
-                        st.markdown(f"**{detail['promo']} / acción {action}**")
-                        st.caption(f"{detail['nombre']} · Grupo {detail['grupo']} {detail['grupo_nombre']}")
-                        st.write(detail["descuento_regla"])
-
+render_client(st, snapshot, query)
 with st.sidebar:
     st.subheader("Estado del relevamiento")
-    st.metric("Acciones del Excel", meta["actions_total"])
-    st.metric("Acciones confirmadas", meta["actions_confirmed"])
-    st.metric("Excluidas por regla incompleta", meta["actions_excluded"])
-    st.metric("Pendientes", meta["actions_pending"])
-    st.caption("Datos auditados contra acciones vigentes y programadas de Chess ERP.")
-
+    st.metric("Acciones vigentes al relevamiento", len(snapshot["actions"]))
+    if snapshot.get("scheduled_actions"): st.metric("Programadas al relevamiento", len(snapshot["scheduled_actions"]))
+    st.metric("Grupos relevados", len(snapshot["members"]))
+    st.caption("Las acciones vencidas se excluyen de la consulta.")
